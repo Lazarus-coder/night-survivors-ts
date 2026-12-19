@@ -7,7 +7,7 @@ import { mulberry32 } from '../src/core/engine';
 import { Run } from '../src/game/run';
 import type { Choice, RunSummary } from '../src/game/run';
 import type { Enemy } from '../src/game/entities';
-import { CHARACTERS, ENEMY_MAP, PASSIVES, RUN_LENGTH, WEAPONS } from '../src/data/gameData';
+import { CHARACTERS, ENEMY_MAP, PASSIVES, RUN_LENGTH, WEAPONS, WEAPON_MAP } from '../src/data/gameData';
 import type { SaveData } from '../src/game/meta';
 
 const freshSave = (): SaveData => ({
@@ -38,8 +38,10 @@ function simulate(charId: string, policy: Policy, opts: { seconds?: number; seed
   let ended: RunSummary | null = null;
   const levels: Record<number, number> = {};
 
+  let offered: Choice[] = [];
+  const remember = (cards: Choice[]) => { offered = cards; };
   const run = new Run(char, save, {
-    onLevelUp: () => {}, onChest: () => {}, onEnd: s => { ended = s; },
+    onLevelUp: remember, onChest: remember, onEnd: s => { ended = s; },
   }, opts.seed ?? 20251014);
   run.camera.viewW = 1920; run.camera.viewH = 1080; run.camera.zoom = 3;
 
@@ -52,6 +54,7 @@ function simulate(charId: string, policy: Policy, opts: { seconds?: number; seed
     // starves every directional weapon because facing follows movement.
     let near = 1e9, nx = 0, ny = 0, threats = 0;
     for (const e of run.enemies.list) {
+      if (e.dead) continue;
       const dx = e.x - run.x, dy = e.y - run.y;
       const d = Math.hypot(dx, dy);
       if (d < 200) threats++;
@@ -62,18 +65,21 @@ function simulate(charId: string, policy: Policy, opts: { seconds?: number; seed
     else if (near < 210) { ax = nx * 0.18; ay = ny * 0.18; }  // creep in only while safe
     let bl: null | { x: number; y: number } = null, bd = Infinity;
     for (const l of run.loot.list) {
+      if (l.pulled || (l.kind === 'food' && run.hp >= run.stats.maxHp)) continue;
       const d = Math.hypot(l.x - run.x, l.y - run.y);
-      if (d < bd) { bd = d; bl = l; }
+      if (d > 0 && d < bd) { bd = d; bl = l; }
     }
-    if (bl && (threats === 0 ? bd < 500 : bd < 110)) { ax += (bl.x - run.x) / bd * 90; ay += (bl.y - run.y) / bd * 90; }
+    if (bl && near >= 95 && (threats === 0 ? bd < 500 : bd < 110)) { ax += (bl.x - run.x) / bd * 90; ay += (bl.y - run.y) / bd * 90; }
     if (ax === 0 && ay === 0) { ax = Math.cos(i / 211) * 60; ay = Math.sin(i / 211) * 60; }
     const m = Math.hypot(ax, ay) || 1;
 
     run.update(DT, ax / m, ay / m);
 
-    if (run.paused) {
-      const choices = roll(run, policy);
-      run.choose(choices[0] ?? null);
+    while (run.paused) {
+      if (!offered.length) throw new Error('paused without an upgrade offer');
+      const choice = pickUpgrade(run, policy, offered);
+      offered = [];
+      run.choose(choice);
       picks++;
     }
 
@@ -100,12 +106,18 @@ function simulate(charId: string, policy: Policy, opts: { seconds?: number; seed
   };
 }
 
-/** Mirrors what the DOM layer would hand back, without needing a document. */
-function roll(run: Run, policy: Policy): Choice[] {
-  const choices = (run as unknown as { rollChoices(n: number, bonus: boolean): Choice[] }).rollChoices(4, false);
-  const rank = RANKS[policy];
-  if (policy === 'random') return choices;
-  return choices.slice().sort((a, b) => (rank[a.kind] ?? 9) - (rank[b.kind] ?? 9));
+function pickUpgrade(run: Run, policy: Policy, choices: Choice[]) {
+  if (policy === 'random') return choices[0];
+  const rank = (card: Choice) => {
+    if (card.kind === 'heal' && run.hp <= run.stats.maxHp * 0.35) return -1;
+    if (card.kind === 'heal' && run.hp >= run.stats.maxHp) return 7;
+    if (card.kind === 'passive' && run.weapons.some(w => {
+      const def = WEAPON_MAP[w.id];
+      return !w.evolved && w.level === def.levels.length && def.evolve?.needs === card.id;
+    })) return 0.5;
+    return RANKS[policy][card.kind];
+  };
+  return choices.reduce((best, card) => rank(card) < rank(best) ? card : best);
 }
 
 // ------------------------------------------------------------- feature tests
@@ -139,23 +151,24 @@ function testAllWeaponsFire(): boolean {
 }
 
 function testEvolution(): boolean {
-  const run = makeRun();
   const def = WEAPONS[0];
-  run.weapons.length = 0;
-  run.weapons.push({ id: def.id, level: def.levels.length, timer: 0, evolved: false, phase: 0 });
-  const choicesBefore = roll(run, 'up').map(c => c.kind);
+  let choices: Choice[] = [];
+  const run = new Run(CHARACTERS[0], freshSave(), {
+    onLevelUp: cards => { choices = cards; }, onChest: cards => { choices = cards; }, onEnd: () => {},
+  }, 1234);
+  armWeapon(run, def.id, def.levels.length, false);
+  run.pendingLevels = 1;
+  run.pendingChests = 1;
+  run.update(DT, 0, 0);
+  const hidden = check('level-up hides evolution before the partner is owned',
+    choices.length === 4 && !choices.some(c => c.kind === 'evolve'));
   run.passives[def.evolve!.needs] = 1;
-  run.stats = run.computeStats();
-  const choices = roll(run, 'up');
-  const evo = choices.find(c => c.kind === 'evolve');
-  check('evolution hidden before the partner passive is owned', !choicesBefore.includes('evolve'));
-  const ok = check('evolution offered once partner is owned', !!evo, `got ${choices.map(c => c.kind).join(',')}`);
-  if (evo) {
-    run.choose(evo);
-    const evolved = run.weapons[0].evolved;
-    return check('evolving mutates the weapon', evolved && ok);
-  }
-  return ok;
+  run.choose(null);
+  const card = pickUpgrade(run, 'up', choices);
+  const offered = check('bot picks evolution from the actual three-card chest',
+    choices.length === 3 && choices.includes(card) && card.kind === 'evolve');
+  run.choose(card);
+  return check('evolving mutates the weapon', run.weapons[0].evolved) && hidden && offered;
 }
 
 function testChestAndBoss(): boolean {
@@ -377,7 +390,7 @@ async function main() {
 
   const past10 = reports.filter(r => r.end >= 600).length;
   console.log(`\nsummary: avg level ${avgLevel} · ${wins}/${reports.length} survived to 15:00 · ${past10}/${reports.length} past 10:00`);
-  console.log(`(the bot only flees and grabs gems; treat these as a floor on human performance, not a difficulty verdict)`);
+  console.log(`(the bot kites, collects loot and ranks the cards it is offered; human play may differ)`);
   console.log(`worst sim step ${worstMs} ms of the 16.7 ms frame budget, before rendering`);
   const tooSoft = past10 < 2;
   if (tooSoft) console.log('NOTE: fewer than 2 bot runs reach 10:00 — the mid game may be punishing');
